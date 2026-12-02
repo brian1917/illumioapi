@@ -276,6 +276,9 @@ func (p *PCE) httpReq(action, apiURL string, body []byte, async bool, headers ma
 		// If we have already tried 6 times, exit
 		if retry > 6 {
 			api.RetryLog = retryLog
+			if err != nil {
+				return api, fmt.Errorf("received 6 errors with 30 second pauses between attempts - last status code %d - last error: %w", api.StatusCode, err)
+			}
 			return api, fmt.Errorf("received 6 errors with 30 second pauses between attempts - last status code %d", api.StatusCode)
 		}
 		// Record this failed attempt before retrying
@@ -285,6 +288,7 @@ func (p *PCE) httpReq(action, apiURL string, body []byte, async bool, headers ma
 		}
 		retry++
 		retryLog = append(retryLog, RetryAttempt{Attempt: retry, StatusCode: api.StatusCode, RequestID: api.RequestID, Err: errMsg})
+		verboseLogf("httpReq - %s %s attempt %d failed (status code %d, error: %q) - retrying in 30 seconds", action, apiURL, retry, api.StatusCode, errMsg)
 		// Sleep for 30 seconds
 		time.Sleep(30 * time.Second)
 		// Retry the API call
