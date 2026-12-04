@@ -36,3 +36,21 @@ for _, w := range pce.WorkloadsSlice {
     fmt.Println(w.Hostname)
 }
 ```
+
+## Async requests
+Collection requests can run as async jobs on the PCE. The package polls the job until it is final. Polling ends with an error if the job is `failed` or `canceled`, if the status requests keep failing, or if a time limit is reached.
+
+The limits are in `illumioapi.AsyncPolling`. Set it before making requests, or use environment variables. Zero switches a limit off.
+
+| Field | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `JobTimeout` | `ILLUMIOAPI_ASYNC_TIMEOUT` | `0` (no limit) | Longest time to wait for one job |
+| `RequestTimeout` | `ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT` | `60s` | Time limit of one status request |
+| `MaxFailures` | `ILLUMIOAPI_ASYNC_MAX_FAILURES` | `7` | Failed status requests in a row before giving up |
+| `MaxBackoff` | `ILLUMIOAPI_ASYNC_MAX_BACKOFF` | `60s` | Upper limit of the wait after a failed status request, before jitter. The wait doubles for each failure in a row. A failed status request is not repeated sooner than the poll interval of the PCE or 5 seconds. The one exception is the last status request at `JobTimeout`. |
+| `Jitter` | `ILLUMIOAPI_ASYNC_JITTER` | `0.2` | Share of each wait that is added at random (0 to 1) |
+
+Durations are Go durations (`90s`, `30m`) or a number of seconds (`90`). A value that cannot be used is reported on stderr and the default is kept.
+```
+illumioapi.AsyncPolling.JobTimeout = 30 * time.Minute
+```
