@@ -2,6 +2,7 @@ package illumioapi
 
 import (
 	"errors"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -109,11 +110,14 @@ func newFakePCE(t *testing.T, poll func(n int) (int, string)) (*fakePCE, PCE) {
 // fastPolling shortens the polling limits for one test: no backoff wait, and 1 s for one status request.
 func fastPolling(t *testing.T) {
 	t.Helper()
-	minBackoff, timeout, interval := asyncPollMinBackoff, asyncPollTimeout, asyncPollDefaultInterval
+	minBackoff, interval, policy := asyncPollMinBackoff, asyncPollDefaultInterval, AsyncPolling
 	t.Cleanup(func() {
-		asyncPollMinBackoff, asyncPollTimeout, asyncPollDefaultInterval = minBackoff, timeout, interval
+		asyncPollMinBackoff, asyncPollDefaultInterval, AsyncPolling = minBackoff, interval, policy
 	})
-	asyncPollMinBackoff, asyncPollTimeout, asyncPollDefaultInterval = 0, time.Second, 0
+	asyncPollMinBackoff, asyncPollDefaultInterval = 0, 0
+	// Start from the defaults, so that ILLUMIOAPI_ASYNC_ variables in the environment do not change the tests
+	AsyncPolling = defaultAsyncPolicy()
+	AsyncPolling.RequestTimeout = time.Second
 }
 
 func (f *fakePCE) counts() (initial, polls, downloads, other int) {
@@ -194,8 +198,8 @@ func TestAsyncPolling(t *testing.T) {
 		{"one status request with half a body", sequence(halfBody, ok(jobDone())), "", 2},
 
 		// Polls that keep failing.
-		{"503 forever", sequence([2]string{"503", ""}), "503", asyncPollMaxFailures},
-		{"no status forever", sequence(ok(`{}`)), "status", asyncPollMaxFailures},
+		{"503 forever", sequence([2]string{"503", ""}), "503", defaultAsyncPolicy().MaxFailures},
+		{"no status forever", sequence(ok(`{}`)), "status", defaultAsyncPolicy().MaxFailures},
 		{"failures do not add up across good polls", sequence(
 			[2]string{"503", ""}, [2]string{"503", ""}, [2]string{"503", ""}, [2]string{"503", ""}, [2]string{"503", ""}, [2]string{"503", ""}, ok(jobBody("running")),
 			[2]string{"503", ""}, [2]string{"503", ""}, [2]string{"503", ""}, [2]string{"503", ""}, [2]string{"503", ""}, [2]string{"503", ""}, ok(jobDone())), "", 14},
@@ -310,28 +314,26 @@ func TestAsyncFailedJobThroughGetCollection(t *testing.T) {
 
 func TestAsyncTimeout(t *testing.T) {
 	fastPolling(t)
-	defer func(d time.Duration) { AsyncTimeout = d }(AsyncTimeout)
-	AsyncTimeout = 200 * time.Millisecond
+	AsyncPolling.JobTimeout = 200 * time.Millisecond
 
 	_, p := newFakePCE(t, sequence([2]string{"200", jobBody("running")}))
 	start := time.Now()
 	api, err := asyncGet(t, p, "GET")
-	if err == nil || !strings.Contains(err.Error(), "AsyncTimeout") || !strings.Contains(err.Error(), "running") {
+	if err == nil || !strings.Contains(err.Error(), "JobTimeout") || !strings.Contains(err.Error(), "running") {
 		t.Fatalf("error = %v, want a timeout that names the last status", err)
 	}
 	if isRetryableFailure(api, err) {
 		t.Error("httpReq would send the request again after a timeout")
 	}
-	if elapsed := time.Since(start); elapsed < AsyncTimeout || elapsed > 5*time.Second {
-		t.Errorf("returned after %s, want about %s", elapsed, AsyncTimeout)
+	if elapsed := time.Since(start); elapsed < AsyncPolling.JobTimeout || elapsed > 5*time.Second {
+		t.Errorf("returned after %s, want about %s", elapsed, AsyncPolling.JobTimeout)
 	}
 }
 
 // A time limit shorter than the poll interval still gives the job one status request, at the limit.
 func TestAsyncTimeoutShorterThanInterval(t *testing.T) {
 	fastPolling(t)
-	defer func(d time.Duration) { AsyncTimeout = d }(AsyncTimeout)
-	AsyncTimeout = 150 * time.Millisecond
+	AsyncPolling.JobTimeout = 150 * time.Millisecond
 
 	for _, tc := range []struct {
 		name    string
@@ -343,36 +345,35 @@ func TestAsyncTimeoutShorterThanInterval(t *testing.T) {
 			f.initialHeaders["Retry-After"] = "30"
 			start := time.Now()
 			_, err := asyncGet(t, p, "GET")
-			if (err != nil) != tc.wantErr || (err != nil && !strings.Contains(err.Error(), "AsyncTimeout")) {
-				t.Errorf("error = %v, want an AsyncTimeout error: %t", err, tc.wantErr)
+			if (err != nil) != tc.wantErr || (err != nil && !strings.Contains(err.Error(), "JobTimeout")) {
+				t.Errorf("error = %v, want a JobTimeout error: %t", err, tc.wantErr)
 			}
 			if _, polls, _, _ := f.counts(); polls != 1 {
 				t.Errorf("polls = %d, want 1", polls)
 			}
-			if elapsed := time.Since(start); elapsed < AsyncTimeout || elapsed > 9*time.Second {
-				t.Errorf("returned after %s, want about %s and much less than the 30 s interval", elapsed, AsyncTimeout)
+			if elapsed := time.Since(start); elapsed < AsyncPolling.JobTimeout || elapsed > 9*time.Second {
+				t.Errorf("returned after %s, want about %s and much less than the 30 s interval", elapsed, AsyncPolling.JobTimeout)
 			}
 		})
 	}
 }
 
-// A status request that gets no answer ends at asyncPollTimeout. After that the time limit applies.
+// A status request that gets no answer ends at RequestTimeout. After that the time limit applies.
 func TestAsyncTimeoutWithNoAnswer(t *testing.T) {
 	fastPolling(t)
-	defer func(d time.Duration) { AsyncTimeout = d }(AsyncTimeout)
-	AsyncTimeout = 100 * time.Millisecond
+	AsyncPolling.JobTimeout = 100 * time.Millisecond
 
 	f, p := newFakePCE(t, sequence([2]string{"-2", ""}))
 	start := time.Now()
 	_, err := asyncGet(t, p, "GET")
-	if err == nil || !strings.Contains(err.Error(), "AsyncTimeout") {
+	if err == nil || !strings.Contains(err.Error(), "JobTimeout") {
 		t.Fatalf("error = %v, want a timeout", err)
 	}
 	if _, polls, _, _ := f.counts(); polls != 1 {
 		t.Errorf("polls = %d, want 1", polls)
 	}
-	if elapsed := time.Since(start); elapsed < asyncPollTimeout || elapsed > asyncPollTimeout+5*time.Second {
-		t.Errorf("returned after %s, want about %s", elapsed, asyncPollTimeout)
+	if elapsed := time.Since(start); elapsed < AsyncPolling.RequestTimeout || elapsed > AsyncPolling.RequestTimeout+5*time.Second {
+		t.Errorf("returned after %s, want about %s", elapsed, AsyncPolling.RequestTimeout)
 	}
 }
 
@@ -499,6 +500,7 @@ func TestAsyncPollInterval(t *testing.T) {
 }
 
 func TestPollMachine(t *testing.T) {
+	const maxFailures = 7
 	// Each state that is not final, with each event
 	steps := []struct {
 		from     pollState
@@ -516,22 +518,34 @@ func TestPollMachine(t *testing.T) {
 		{pollRetrying, 1, pollJobDone, pollDone},
 		{pollRetrying, 1, pollJobFailed, pollFailed},
 		{pollRetrying, 1, pollTransient, pollRetrying},
-		{pollRetrying, asyncPollMaxFailures - 1, pollTransient, pollFailed},
+		{pollRetrying, maxFailures - 1, pollTransient, pollFailed},
+		{pollRetrying, maxFailures - 2, pollTransient, pollRetrying},
 		{pollRetrying, 1, pollPermanent, pollFailed},
 		{pollRetrying, 1, pollDeadline, pollFailed},
 	}
 	for _, s := range steps {
-		m := pollMachine{state: s.from, failures: s.failures}
+		m := pollMachine{state: s.from, failures: s.failures, maxFailures: maxFailures}
 		if got := m.apply(s.event); got != s.want {
 			t.Errorf("state %d, %d failures, event %d: got state %d, want %d", s.from, s.failures, s.event, got, s.want)
 		}
 	}
 
 	// A good status request clears the failure count
-	m := pollMachine{state: pollRetrying, failures: asyncPollMaxFailures - 1}
+	m := pollMachine{state: pollRetrying, failures: maxFailures - 1, maxFailures: maxFailures}
 	m.apply(pollJobActive)
 	if m.failures != 0 {
 		t.Errorf("failures = %d after a good status request, want 0", m.failures)
+	}
+
+	// With maxFailures of zero the machine never gives up on failed status requests
+	m = pollMachine{}
+	for i := 0; i < 1000; i++ {
+		if got := m.apply(pollTransient); got != pollRetrying {
+			t.Fatalf("no failure limit: state %d after %d failures, want retrying", got, i+1)
+		}
+	}
+	if got := m.apply(pollJobDone); got != pollDone {
+		t.Errorf("no failure limit: state %d after done, want done", got)
 	}
 
 	// Final states do not change
@@ -595,6 +609,7 @@ func TestClassifyAsyncPoll(t *testing.T) {
 
 func TestPollWait(t *testing.T) {
 	s := time.Second
+	policy := defaultAsyncPolicy()
 	tests := []struct {
 		base     time.Duration
 		failures int
@@ -604,29 +619,29 @@ func TestPollWait(t *testing.T) {
 		{5 * s, 1, 10 * s, 12 * s},
 		{5 * s, 2, 20 * s, 24 * s},
 		{5 * s, 3, 40 * s, 48 * s},
-		{5 * s, 4, 60 * s, 72 * s}, // 80 s is cut to asyncPollMaxWait
+		{5 * s, 4, 60 * s, 72 * s}, // 80 s is cut to MaxBackoff
 		{5 * s, 50, 60 * s, 72 * s},
 		{0, 0, 0, 0},
 		{0, 1, 10 * s, 12 * s}, // with no PCE interval the backoff starts from asyncPollMinBackoff
 		{1 * s, 2, 20 * s, 24 * s},
 		{40 * s, 1, 60 * s, 72 * s},
-		{90 * s, 0, 90 * s, 108 * s}, // a PCE interval above asyncPollMaxWait is kept
+		{90 * s, 0, 90 * s, 108 * s}, // a PCE interval above MaxBackoff is kept
 		{90 * s, 3, 90 * s, 108 * s},
 		{asyncPollMaxInterval, 60, asyncPollMaxInterval, asyncPollMaxInterval + asyncPollMaxInterval/5},
 	}
 	for _, tc := range tests {
-		if got := pollWait(tc.base, tc.failures, 0); got != tc.min {
+		if got := pollWait(policy, tc.base, tc.failures, 0); got != tc.min {
 			t.Errorf("pollWait(%s, %d, 0) = %s, want %s", tc.base, tc.failures, got, tc.min)
 		}
 		for _, rnd := range []float64{0.25, 0.5, 0.75, 0.999999} {
-			if got := pollWait(tc.base, tc.failures, rnd); got < tc.min || got > tc.max || got < tc.base {
+			if got := pollWait(policy, tc.base, tc.failures, rnd); got < tc.min || got > tc.max || got < tc.base {
 				t.Errorf("pollWait(%s, %d, %v) = %s, want %s to %s", tc.base, tc.failures, rnd, got, tc.min, tc.max)
 			}
 		}
 	}
 
 	// The jitter must change the wait
-	if pollWait(5*s, 0, 0) == pollWait(5*s, 0, 0.9) || pollWait(5*s, 2, 0) == pollWait(5*s, 2, 0.9) {
+	if pollWait(policy, 5*s, 0, 0) == pollWait(policy, 5*s, 0, 0.9) || pollWait(policy, 5*s, 2, 0) == pollWait(policy, 5*s, 2, 0.9) {
 		t.Error("pollWait does not depend on the random number")
 	}
 	for i := 0; i < 100; i++ {
@@ -635,13 +650,329 @@ func TestPollWait(t *testing.T) {
 		}
 	}
 
-	// The time that asyncPollMaxFailures failed status requests in a row take, with the PCE interval of 5 s and no jitter.
+	// The time that the default number of failed status requests in a row take, with the PCE interval of 5 s and no jitter.
 	// It must not be shorter than the 210 s that httpReq gives a failing request (7 pauses of 30 s).
 	total := time.Duration(0)
-	for failures := 0; failures < asyncPollMaxFailures; failures++ {
-		total += pollWait(5*s, failures, 0)
+	for failures := 0; failures < policy.MaxFailures; failures++ {
+		total += pollWait(policy, 5*s, failures, 0)
 	}
 	if total < 210*s {
-		t.Errorf("%d failed status requests take %s, want 210 s or more", asyncPollMaxFailures, total)
+		t.Errorf("%d failed status requests take %s, want 210 s or more", policy.MaxFailures, total)
+	}
+}
+
+// The settings change the wait. Zero switches a setting off.
+func TestPollWaitSettings(t *testing.T) {
+	s := time.Second
+	tests := []struct {
+		name       string
+		maxBackoff time.Duration
+		jitter     float64
+		base       time.Duration
+		failures   int
+		min, max   time.Duration // the wait for rnd = 0 and the limit for rnd -> 1
+	}{
+		{"no jitter", 60 * s, 0, 5 * s, 0, 5 * s, 5 * s},
+		{"no jitter with backoff", 60 * s, 0, 5 * s, 2, 20 * s, 20 * s},
+		{"jitter 0.5", 60 * s, 0.5, 5 * s, 0, 5 * s, 7500 * time.Millisecond},
+		{"full jitter", 60 * s, 1, 5 * s, 0, 5 * s, 10 * s},
+		{"full jitter with backoff", 60 * s, 1, 5 * s, 4, 60 * s, 120 * s},
+		{"no backoff", 0, 0, 5 * s, 6, 5 * s, 5 * s},
+		{"no backoff keeps a longer PCE interval", 0, 0, 30 * s, 6, 30 * s, 30 * s},
+		{"no backoff still waits if the PCE asked for no wait", 0, 0, 0, 3, 5 * s, 5 * s},
+		{"backoff limit below the interval is no backoff", 2 * s, 0, 5 * s, 3, 5 * s, 5 * s},
+		{"backoff limit below 5 s does not shorten the wait after a failure", 2 * s, 0, 1 * s, 1, 5 * s, 5 * s},
+		{"no backoff with a PCE interval below 5 s", 0, 0, 1 * s, 4, 5 * s, 5 * s},
+		{"PCE interval below 5 s with no failure is kept", 0, 0, 1 * s, 0, 1 * s, 1 * s},
+		{"backoff limit 20 s", 20 * s, 0, 5 * s, 1, 10 * s, 10 * s},
+		{"backoff limit 20 s is reached", 20 * s, 0, 5 * s, 5, 20 * s, 20 * s},
+		{"backoff limit 15 s cuts 20 s", 15 * s, 0, 5 * s, 2, 15 * s, 15 * s},
+		{"backoff limit 10 min", 600 * s, 0, 5 * s, 6, 320 * s, 320 * s},
+		{"backoff limit 10 min is reached", 600 * s, 0.2, 5 * s, 40, 600 * s, 720 * s},
+		{"largest values do not overflow", time.Duration(math.MaxInt64), 1, asyncPollMaxInterval, 1000, time.Duration(math.MaxInt64 / 2), time.Duration(math.MaxInt64)},
+	}
+	for _, tc := range tests {
+		policy := AsyncPolicy{MaxBackoff: tc.maxBackoff, Jitter: tc.jitter}.normalized()
+		if got := pollWait(policy, tc.base, tc.failures, 0); got != tc.min && tc.name != "largest values do not overflow" {
+			t.Errorf("%s: pollWait with rnd 0 = %s, want %s", tc.name, got, tc.min)
+		}
+		for _, rnd := range []float64{0, 0.5, 0.999999} {
+			if got := pollWait(policy, tc.base, tc.failures, rnd); got < tc.min || got > tc.max || got < tc.base {
+				t.Errorf("%s: pollWait with rnd %v = %s, want %s to %s", tc.name, rnd, got, tc.min, tc.max)
+			}
+		}
+	}
+}
+
+func TestAsyncPolicyFromEnv(t *testing.T) {
+	def := defaultAsyncPolicy()
+	if def.JobTimeout != 0 || def.RequestTimeout != 60*time.Second || def.MaxFailures != 7 || def.MaxBackoff != 60*time.Second || def.Jitter != 0.2 {
+		t.Fatalf("defaults changed: %+v", def)
+	}
+	with := func(change func(*AsyncPolicy)) AsyncPolicy {
+		policy := defaultAsyncPolicy()
+		change(&policy)
+		return policy
+	}
+	tests := []struct {
+		name     string
+		env      map[string]string
+		want     AsyncPolicy
+		problems []string // one part of each expected message
+	}{
+		{"nothing set", nil, def, nil},
+		{"empty values", map[string]string{"ILLUMIOAPI_ASYNC_TIMEOUT": "", "ILLUMIOAPI_ASYNC_JITTER": "  "}, def, nil},
+		{"all set", map[string]string{
+			"ILLUMIOAPI_ASYNC_TIMEOUT":         "30m",
+			"ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT": "2m30s",
+			"ILLUMIOAPI_ASYNC_MAX_FAILURES":    "12",
+			"ILLUMIOAPI_ASYNC_MAX_BACKOFF":     "5m",
+			"ILLUMIOAPI_ASYNC_JITTER":          "0.5",
+		}, AsyncPolicy{JobTimeout: 30 * time.Minute, RequestTimeout: 150 * time.Second, MaxFailures: 12, MaxBackoff: 5 * time.Minute, Jitter: 0.5}, nil},
+		{"all off", map[string]string{
+			"ILLUMIOAPI_ASYNC_TIMEOUT":         "0",
+			"ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT": "0",
+			"ILLUMIOAPI_ASYNC_MAX_FAILURES":    "0",
+			"ILLUMIOAPI_ASYNC_MAX_BACKOFF":     "0s",
+			"ILLUMIOAPI_ASYNC_JITTER":          "0",
+		}, AsyncPolicy{}, nil},
+		{"seconds without a unit", map[string]string{"ILLUMIOAPI_ASYNC_TIMEOUT": "1800", "ILLUMIOAPI_ASYNC_MAX_BACKOFF": " 90 "},
+			with(func(c *AsyncPolicy) { c.JobTimeout = 30 * time.Minute; c.MaxBackoff = 90 * time.Second }), nil},
+		{"jitter limits", map[string]string{"ILLUMIOAPI_ASYNC_JITTER": "1"}, with(func(c *AsyncPolicy) { c.Jitter = 1 }), nil},
+		{"one bad value does not stop the others", map[string]string{"ILLUMIOAPI_ASYNC_TIMEOUT": "soon", "ILLUMIOAPI_ASYNC_MAX_FAILURES": "3"},
+			with(func(c *AsyncPolicy) { c.MaxFailures = 3 }), []string{`ILLUMIOAPI_ASYNC_TIMEOUT="soon"`}},
+		{"negative values", map[string]string{
+			"ILLUMIOAPI_ASYNC_TIMEOUT":         "-5m",
+			"ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT": "-1",
+			"ILLUMIOAPI_ASYNC_MAX_FAILURES":    "-1",
+			"ILLUMIOAPI_ASYNC_MAX_BACKOFF":     "-1s",
+			"ILLUMIOAPI_ASYNC_JITTER":          "-0.1",
+		}, def, []string{"ILLUMIOAPI_ASYNC_TIMEOUT", "ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT", "ILLUMIOAPI_ASYNC_MAX_FAILURES", "ILLUMIOAPI_ASYNC_MAX_BACKOFF", "ILLUMIOAPI_ASYNC_JITTER"}},
+		{"jitter as a percentage", map[string]string{"ILLUMIOAPI_ASYNC_JITTER": "20"}, def, []string{"from 0 to 1"}},
+		{"jitter with a percent sign", map[string]string{"ILLUMIOAPI_ASYNC_JITTER": "20%"}, def, []string{"ILLUMIOAPI_ASYNC_JITTER"}},
+		{"jitter that is not a number", map[string]string{"ILLUMIOAPI_ASYNC_JITTER": "NaN"}, def, []string{"ILLUMIOAPI_ASYNC_JITTER"}},
+		{"jitter that is infinite", map[string]string{"ILLUMIOAPI_ASYNC_JITTER": "+Inf"}, def, []string{"ILLUMIOAPI_ASYNC_JITTER"}},
+		{"failures that are not whole", map[string]string{"ILLUMIOAPI_ASYNC_MAX_FAILURES": "2.5"}, def, []string{"whole number"}},
+		{"failures with a unit", map[string]string{"ILLUMIOAPI_ASYNC_MAX_FAILURES": "7x"}, def, []string{"ILLUMIOAPI_ASYNC_MAX_FAILURES"}},
+		{"failures too large", map[string]string{"ILLUMIOAPI_ASYNC_MAX_FAILURES": "99999999999999999999"}, def, []string{"ILLUMIOAPI_ASYNC_MAX_FAILURES"}},
+		{"duration with a wrong unit", map[string]string{"ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT": "2 minutes"}, def, []string{"ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT"}},
+		{"duration in days", map[string]string{"ILLUMIOAPI_ASYNC_TIMEOUT": "1d"}, def, []string{"ILLUMIOAPI_ASYNC_TIMEOUT"}},
+		{"seconds too large", map[string]string{"ILLUMIOAPI_ASYNC_TIMEOUT": "9223372037"}, def, []string{"ILLUMIOAPI_ASYNC_TIMEOUT"}},
+		{"largest seconds", map[string]string{"ILLUMIOAPI_ASYNC_TIMEOUT": "9223372036"}, with(func(c *AsyncPolicy) { c.JobTimeout = 9223372036 * time.Second }), nil},
+		{"duration too large", map[string]string{"ILLUMIOAPI_ASYNC_TIMEOUT": "9999999999h"}, def, []string{"ILLUMIOAPI_ASYNC_TIMEOUT"}},
+		{"fraction of a second", map[string]string{"ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT": "1.5s"}, with(func(c *AsyncPolicy) { c.RequestTimeout = 1500 * time.Millisecond }), nil},
+		{"fraction without a unit", map[string]string{"ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT": "1.5"}, def, []string{"ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT"}},
+		// ParseDuration reads these as zero, which would switch the limit off without a message
+		{"negative part of a nanosecond", map[string]string{"ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT": "-0.1ns"}, def, []string{"ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT"}},
+		{"negative zero", map[string]string{"ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT": "-0", "ILLUMIOAPI_ASYNC_MAX_BACKOFF": "-0s"}, def, []string{"ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT", "ILLUMIOAPI_ASYNC_MAX_BACKOFF"}},
+		{"plus sign", map[string]string{"ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT": "+90"}, with(func(c *AsyncPolicy) { c.RequestTimeout = 90 * time.Second }), nil},
+	}
+	for _, tc := range tests {
+		got, problems := asyncPolicyFromEnv(func(name string) string { return tc.env[name] })
+		if got != tc.want {
+			t.Errorf("%s: policy = %+v, want %+v", tc.name, got, tc.want)
+		}
+		if got != got.normalized() {
+			t.Errorf("%s: policy %+v from the environment is not normalized", tc.name, got)
+		}
+		if len(problems) != len(tc.problems) {
+			t.Errorf("%s: problems = %q, want %d", tc.name, problems, len(tc.problems))
+			continue
+		}
+		for i, part := range tc.problems {
+			if !strings.Contains(problems[i], part) || !strings.Contains(problems[i], "ignoring") {
+				t.Errorf("%s: problem %q does not contain %q", tc.name, problems[i], part)
+			}
+		}
+	}
+}
+
+// A value that cannot be used gives one line of warning, and the other values are used.
+func TestLoadAsyncPolicyWarnings(t *testing.T) {
+	env := map[string]string{"ILLUMIOAPI_ASYNC_JITTER": "20", "ILLUMIOAPI_ASYNC_TIMEOUT": "soon", "ILLUMIOAPI_ASYNC_MAX_FAILURES": "3"}
+	var warnings strings.Builder
+	policy := loadAsyncPolicy(func(name string) string { return env[name] }, &warnings)
+	if want := (AsyncPolicy{RequestTimeout: 60 * time.Second, MaxFailures: 3, MaxBackoff: 60 * time.Second, Jitter: 0.2}); policy != want {
+		t.Errorf("policy = %+v, want %+v", policy, want)
+	}
+	lines := strings.Split(strings.TrimSpace(warnings.String()), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], `illumioapi: ignoring ILLUMIOAPI_ASYNC_TIMEOUT="soon"`) || !strings.HasPrefix(lines[1], `illumioapi: ignoring ILLUMIOAPI_ASYNC_JITTER="20"`) {
+		t.Errorf("warnings = %q, want one line for each of the 2 bad values", warnings.String())
+	}
+
+	warnings.Reset()
+	if policy := loadAsyncPolicy(func(string) string { return "" }, &warnings); policy != defaultAsyncPolicy() || warnings.Len() != 0 {
+		t.Errorf("nothing set: policy = %+v, warnings = %q", policy, warnings.String())
+	}
+}
+
+func TestAsyncPolicyNormalized(t *testing.T) {
+	def := defaultAsyncPolicy()
+	if def.normalized() != def {
+		t.Errorf("the defaults change when normalized: %+v", def.normalized())
+	}
+	if got := (AsyncPolicy{}).normalized(); got != (AsyncPolicy{}) {
+		t.Errorf("the zero policy changes when normalized: %+v", got)
+	}
+	bad := AsyncPolicy{JobTimeout: -1, RequestTimeout: -time.Second, MaxFailures: -3, MaxBackoff: -time.Hour, Jitter: -0.5}
+	if got := bad.normalized(); got != (AsyncPolicy{}) {
+		t.Errorf("negative values: got %+v, want all off", got)
+	}
+	for in, want := range map[float64]float64{0: 0, 0.2: 0.2, 1: 1, 1.5: 1, 20: 1, math.Inf(1): 1, math.Inf(-1): 0, math.NaN(): 0} {
+		if got := (AsyncPolicy{Jitter: in}).normalized().Jitter; got != want {
+			t.Errorf("Jitter %v: got %v, want %v", in, got, want)
+		}
+	}
+	// A policy with bad values must not give a wait that is negative or shorter than the PCE interval
+	for _, policy := range []AsyncPolicy{bad, {Jitter: math.NaN()}, {Jitter: math.Inf(1), MaxBackoff: time.Duration(math.MaxInt64)}} {
+		for failures := 0; failures < 70; failures++ {
+			for _, base := range []time.Duration{0, 5 * time.Second, asyncPollMaxInterval} {
+				if got := pollWait(policy.normalized(), base, failures, 0.999999); got < base || (failures > 0 && got < asyncPollMinBackoff) {
+					t.Fatalf("policy %+v, base %s, %d failures: wait %s", policy, base, failures, got)
+				}
+			}
+		}
+	}
+}
+
+// MaxFailures sets the number of failed status requests in a row that end the polling.
+func TestAsyncMaxFailuresSetting(t *testing.T) {
+	down := [2]string{"503", ""}
+	t.Run("limit of 2", func(t *testing.T) {
+		fastPolling(t)
+		AsyncPolling.MaxFailures = 2
+		f, p := newFakePCE(t, sequence(down))
+		_, err := asyncGet(t, p, "GET")
+		if err == nil || !strings.Contains(err.Error(), "2 status requests in a row failed") {
+			t.Errorf("error = %v, want 2 failed status requests", err)
+		}
+		if _, polls, _, _ := f.counts(); polls != 2 {
+			t.Errorf("polls = %d, want 2", polls)
+		}
+	})
+	t.Run("limit of 1", func(t *testing.T) {
+		fastPolling(t)
+		AsyncPolling.MaxFailures = 1
+		f, p := newFakePCE(t, sequence(down, [2]string{"200", jobDone()}))
+		if _, err := asyncGet(t, p, "GET"); err == nil {
+			t.Error("no error, want the first failed status request to end the polling")
+		}
+		if _, polls, _, _ := f.counts(); polls != 1 {
+			t.Errorf("polls = %d, want 1", polls)
+		}
+	})
+	t.Run("no limit", func(t *testing.T) {
+		fastPolling(t)
+		AsyncPolling.MaxFailures = 0
+		responses := make([][2]string, 0, 31)
+		for i := 0; i < 30; i++ {
+			responses = append(responses, down)
+		}
+		f, p := newFakePCE(t, sequence(append(responses, [2]string{"200", jobDone()})...))
+		if _, err := asyncGet(t, p, "GET"); err != nil {
+			t.Errorf("unexpected error: %s", err)
+		}
+		if _, polls, _, _ := f.counts(); polls != 31 {
+			t.Errorf("polls = %d, want 31", polls)
+		}
+	})
+	t.Run("no limit still ends at JobTimeout", func(t *testing.T) {
+		fastPolling(t)
+		AsyncPolling.MaxFailures = 0
+		AsyncPolling.JobTimeout = 200 * time.Millisecond
+		_, p := newFakePCE(t, sequence(down))
+		if _, err := asyncGet(t, p, "GET"); err == nil || !strings.Contains(err.Error(), "JobTimeout") {
+			t.Errorf("error = %v, want a JobTimeout error", err)
+		}
+	})
+}
+
+// RequestTimeout sets how long one status request can take. Zero means no limit.
+func TestAsyncRequestTimeoutSetting(t *testing.T) {
+	// The fake PCE holds the first status request for 5 s, or until the client gives up
+	for _, tc := range []struct {
+		name     string
+		timeout  time.Duration
+		min, max time.Duration
+	}{
+		{"300 ms", 300 * time.Millisecond, 300 * time.Millisecond, 3 * time.Second},
+		{"no limit", 0, 4500 * time.Millisecond, 15 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastPolling(t)
+			AsyncPolling.RequestTimeout = tc.timeout
+			f, p := newFakePCE(t, sequence([2]string{"-2", ""}, [2]string{"200", jobDone()}))
+			start := time.Now()
+			if _, err := asyncGet(t, p, "GET"); err != nil {
+				t.Fatalf("unexpected error: %s", err)
+			}
+			if elapsed := time.Since(start); elapsed < tc.min || elapsed > tc.max {
+				t.Errorf("returned after %s, want %s to %s", elapsed, tc.min, tc.max)
+			}
+			if _, polls, _, _ := f.counts(); polls != 2 {
+				t.Errorf("polls = %d, want 2", polls)
+			}
+		})
+	}
+}
+
+// MaxBackoff sets the wait after failed status requests.
+// The exact waits are in TestPollWaitSettings. This test shows that asyncWait uses the setting.
+func TestAsyncBackoffSettings(t *testing.T) {
+	down := [2]string{"503", ""}
+	failThenDone := sequence(down, down, down, down, down, [2]string{"200", jobDone()})
+	for _, tc := range []struct {
+		name       string
+		maxBackoff time.Duration
+		min, max   time.Duration
+	}{
+		// Waits with a start value of 50 ms: 0, then 100, 200, 400, 800 and 1600 ms
+		{"backoff to 60 s", 60 * time.Second, 3100 * time.Millisecond, 30 * time.Second},
+		// Waits: 0, then 100 ms and 4 times 120 ms. The upper limit is far below the 3100 ms of the case above.
+		{"backoff to 120 ms", 120 * time.Millisecond, 580 * time.Millisecond, 2500 * time.Millisecond},
+		// Waits: 0, then 5 times 50 ms
+		{"no backoff", 0, 250 * time.Millisecond, 2500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastPolling(t)
+			asyncPollMinBackoff = 50 * time.Millisecond
+			AsyncPolling.MaxBackoff, AsyncPolling.Jitter = tc.maxBackoff, 0
+			_, p := newFakePCE(t, failThenDone)
+			start := time.Now()
+			if _, err := asyncGet(t, p, "GET"); err != nil {
+				t.Fatalf("unexpected error: %s", err)
+			}
+			if elapsed := time.Since(start); elapsed < tc.min || elapsed > tc.max {
+				t.Errorf("returned after %s, want %s to %s", elapsed, tc.min, tc.max)
+			}
+		})
+	}
+}
+
+// Bad values set in code must not change the result of a healthy request.
+func TestAsyncBadPolicyInCode(t *testing.T) {
+	fastPolling(t)
+	AsyncPolling = AsyncPolicy{JobTimeout: -time.Hour, RequestTimeout: -1, MaxFailures: -1, MaxBackoff: -1, Jitter: math.NaN()}
+	f, p := newFakePCE(t, sequence([2]string{"200", jobBody("running")}, [2]string{"503", ""}, [2]string{"200", jobDone()}))
+	if _, err := asyncGet(t, p, "GET"); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	if _, polls, _, _ := f.counts(); polls != 3 {
+		t.Errorf("polls = %d, want 3", polls)
+	}
+}
+
+// A negative jitter set in code must not make the wait shorter than the interval the PCE asked for.
+func TestAsyncNegativeJitterInCode(t *testing.T) {
+	fastPolling(t)
+	AsyncPolling.Jitter = -1000
+	f, p := newFakePCE(t, sequence([2]string{"200", jobDone()}))
+	f.initialHeaders["Retry-After"] = "1"
+	start := time.Now()
+	if _, err := asyncGet(t, p, "GET"); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	if elapsed := time.Since(start); elapsed < time.Second {
+		t.Errorf("returned after %s, want 1 s or more", elapsed)
 	}
 }

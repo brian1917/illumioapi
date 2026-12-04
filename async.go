@@ -6,38 +6,159 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
-// AsyncTimeout is the longest time to wait for an async job to finish. Zero means no limit.
-// The last status request starts when this time is over, and can add up to one minute.
-// It can be set with the ILLUMIOAPI_ASYNC_TIMEOUT environment variable, for example "30m".
-// Set it before making requests: it is not safe to change while requests are in progress.
-var AsyncTimeout time.Duration
+// AsyncPolicy holds the limits for polling an async job. Zero switches a limit off.
+type AsyncPolicy struct {
+	// JobTimeout is the longest time to wait for a job to finish. Zero means no limit.
+	// The last status request starts when this time is over, and can add up to RequestTimeout.
+	JobTimeout time.Duration
+	// RequestTimeout is the time limit of one status request. Zero means no limit:
+	// a status request that gets no answer then never ends.
+	RequestTimeout time.Duration
+	// MaxFailures is the number of failed status requests in a row before giving up. Zero means never give up.
+	MaxFailures int
+	// MaxBackoff is the upper limit of the wait after a failed status request, before jitter.
+	// The wait doubles for each failure in a row up to this value.
+	// Zero, or a value below the poll interval or below 5 seconds, means no backoff:
+	// the wait after a failed status request is then the poll interval, but not less than 5 seconds.
+	// Only the last status request, at JobTimeout, can come sooner.
+	MaxBackoff time.Duration
+	// Jitter is the share of each wait that is added to it at random, from 0 to 1,
+	// so that clients started together drift apart. Zero means no jitter.
+	Jitter float64
+}
 
-func init() {
-	if d, err := time.ParseDuration(os.Getenv("ILLUMIOAPI_ASYNC_TIMEOUT")); err == nil && d > 0 {
-		AsyncTimeout = d
+// AsyncPolling is the policy for all async requests. Each job reads it one time, when the job starts.
+// Set it before making requests: it is not safe to change while requests are in progress.
+//
+// The defaults can be changed with environment variables. Durations are Go durations ("90s", "30m") or seconds ("90").
+//
+//	ILLUMIOAPI_ASYNC_TIMEOUT          JobTimeout      default 0 (no limit)
+//	ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT  RequestTimeout  default 60s
+//	ILLUMIOAPI_ASYNC_MAX_FAILURES     MaxFailures     default 7 (about 4 to 5 minutes)
+//	ILLUMIOAPI_ASYNC_MAX_BACKOFF      MaxBackoff      default 60s
+//	ILLUMIOAPI_ASYNC_JITTER           Jitter          default 0.2
+//
+// A value that cannot be used is reported on stderr and the default is kept.
+var AsyncPolling = defaultAsyncPolicy()
+
+func defaultAsyncPolicy() AsyncPolicy {
+	return AsyncPolicy{
+		RequestTimeout: 60 * time.Second,
+		MaxFailures:    7,
+		MaxBackoff:     60 * time.Second,
+		Jitter:         0.2,
 	}
 }
 
-// Limits for polling an async job. They are variables so that tests can shorten them.
-var (
-	asyncPollMaxFailures     = 7                // failed status requests in a row before giving up (about 4 to 5 minutes)
-	asyncPollMinBackoff      = 5 * time.Second  // the backoff after a failure starts at twice this value, or twice the PCE interval if that is longer
-	asyncPollMaxWait         = 60 * time.Second // upper limit of the backoff, before jitter
-	asyncPollTimeout         = 60 * time.Second // time limit of one status request
-	asyncPollDefaultInterval = 5 * time.Second  // used if the PCE sends no usable Retry-After header
-	asyncPollMaxInterval     = time.Hour        // a longer Retry-After is cut to this value
-)
+func init() {
+	AsyncPolling = loadAsyncPolicy(os.Getenv, os.Stderr)
+}
 
-// asyncPollJitter is the share of each wait that is added to it at random, so that clients started together drift apart.
-const asyncPollJitter = 0.2
+// loadAsyncPolicy returns the policy from the environment and writes one line to warnings for each value that cannot be used.
+func loadAsyncPolicy(getenv func(string) string, warnings io.Writer) AsyncPolicy {
+	policy, problems := asyncPolicyFromEnv(getenv)
+	for _, problem := range problems {
+		fmt.Fprintln(warnings, "illumioapi: "+problem)
+	}
+	return policy
+}
+
+// asyncPolicyFromEnv returns the default policy with the values of the ILLUMIOAPI_ASYNC_ environment variables.
+// It also returns one message for each value that cannot be used.
+func asyncPolicyFromEnv(getenv func(string) string) (AsyncPolicy, []string) {
+	policy := defaultAsyncPolicy()
+	var problems []string
+	read := func(name, want string, set func(value string) bool) {
+		if value := strings.TrimSpace(getenv(name)); value != "" && !set(value) {
+			problems = append(problems, fmt.Sprintf("ignoring %s=%q: want %s", name, value, want))
+		}
+	}
+	duration := func(target *time.Duration) func(string) bool {
+		return func(value string) bool {
+			d, ok := parseAsyncDuration(value)
+			if ok {
+				*target = d
+			}
+			return ok
+		}
+	}
+	const durationHelp = `a duration such as "90s" or "30m", or a number of seconds, not negative`
+	read("ILLUMIOAPI_ASYNC_TIMEOUT", durationHelp, duration(&policy.JobTimeout))
+	read("ILLUMIOAPI_ASYNC_REQUEST_TIMEOUT", durationHelp, duration(&policy.RequestTimeout))
+	read("ILLUMIOAPI_ASYNC_MAX_FAILURES", "a whole number, not negative", func(value string) bool {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 {
+			return false
+		}
+		policy.MaxFailures = n
+		return true
+	})
+	read("ILLUMIOAPI_ASYNC_MAX_BACKOFF", durationHelp, duration(&policy.MaxBackoff))
+	read("ILLUMIOAPI_ASYNC_JITTER", "a number from 0 to 1", func(value string) bool {
+		f, err := strconv.ParseFloat(value, 64)
+		if err != nil || !(f >= 0 && f <= 1) { // the negated form also refuses NaN
+			return false
+		}
+		policy.Jitter = f
+		return true
+	})
+	return policy, problems
+}
+
+// parseAsyncDuration reads a Go duration or a whole number of seconds. Negative values are refused.
+func parseAsyncDuration(value string) (time.Duration, bool) {
+	if strings.HasPrefix(value, "-") { // also "-0.1ns", which ParseDuration reads as zero
+		return 0, false
+	}
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if seconds > int64(math.MaxInt64/time.Second) {
+			return 0, false
+		}
+		return time.Duration(seconds) * time.Second, true
+	}
+	d, err := time.ParseDuration(value)
+	return d, err == nil
+}
+
+// normalized returns the policy with values that make no sense replaced: negative limits are off, and Jitter is kept in 0 to 1.
+func (c AsyncPolicy) normalized() AsyncPolicy {
+	if c.JobTimeout < 0 {
+		c.JobTimeout = 0
+	}
+	if c.RequestTimeout < 0 {
+		c.RequestTimeout = 0
+	}
+	if c.MaxFailures < 0 {
+		c.MaxFailures = 0
+	}
+	if c.MaxBackoff < 0 {
+		c.MaxBackoff = 0
+	}
+	if !(c.Jitter >= 0) { // negative or NaN
+		c.Jitter = 0
+	}
+	if c.Jitter > 1 {
+		c.Jitter = 1
+	}
+	return c
+}
+
+// Guards for polling an async job. They are not settings. They are variables so that tests can shorten them.
+var (
+	asyncPollMinBackoff      = 5 * time.Second // the backoff after a failure starts at twice this value, or twice the PCE interval if that is longer
+	asyncPollDefaultInterval = 5 * time.Second // used if the PCE sends no usable Retry-After header
+	asyncPollMaxInterval     = time.Hour       // a longer Retry-After is cut to this value
+)
 
 // pollState is the state of a polling operation.
 type pollState int
@@ -58,7 +179,7 @@ const (
 	pollJobFailed                  // the PCE ended the job without a result
 	pollTransient                  // the status request failed in a way that can pass (408, 429, 5xx, network)
 	pollPermanent                  // the status request failed in a way that will not pass (other 4xx)
-	pollDeadline                   // AsyncTimeout is over
+	pollDeadline                   // JobTimeout is over
 )
 
 // pollMachine is the state machine of a polling operation.
@@ -66,14 +187,15 @@ const (
 //	waiting  --active-->    waiting
 //	waiting  --transient--> retrying
 //	retrying --active-->    waiting
-//	retrying --transient--> retrying, or failed after asyncPollMaxFailures in a row
+//	retrying --transient--> retrying, or failed after maxFailures in a row
 //	any      --done-->      done
 //	any      --job failed, permanent, deadline--> failed
 //
 // done and failed are final.
 type pollMachine struct {
-	state    pollState
-	failures int // failed status requests in a row
+	state       pollState
+	failures    int // failed status requests in a row
+	maxFailures int // give up at this number of failures in a row. Zero means never give up.
 }
 
 // apply moves the machine to its next state and returns it.
@@ -89,7 +211,7 @@ func (m *pollMachine) apply(ev pollEvent) pollState {
 	case pollTransient:
 		m.failures++
 		m.state = pollRetrying
-		if m.failures >= asyncPollMaxFailures {
+		if m.maxFailures > 0 && m.failures >= m.maxFailures {
 			m.state = pollFailed
 		}
 	default: // pollJobFailed, pollPermanent, pollDeadline
@@ -132,26 +254,34 @@ func classifyAsyncPoll(api APIResponse, err error, job asyncResults) (pollEvent,
 // base is the interval the PCE asked for. failures is the number of failed status requests in a row.
 // rnd is a random number in [0,1).
 //
-// With no failures the wait is base. With failures it doubles for each failure up to asyncPollMaxWait.
-// Up to asyncPollJitter of the wait is then added. The wait is never shorter than base.
-func pollWait(base time.Duration, failures int, rnd float64) time.Duration {
+// With no failures the wait is base. With failures it starts from base, or from asyncPollMinBackoff if that is longer,
+// and doubles for each failure up to policy.MaxBackoff. A MaxBackoff below the start value does not shorten the wait.
+// Up to policy.Jitter of the wait is then added. The wait is never shorter than base.
+// policy must be normalized.
+func pollWait(policy AsyncPolicy, base time.Duration, failures int, rnd float64) time.Duration {
 	wait := base
 	if failures > 0 {
 		if wait < asyncPollMinBackoff {
 			wait = asyncPollMinBackoff
 		}
-		limit := asyncPollMaxWait
+		limit := policy.MaxBackoff
 		if limit < wait {
 			limit = wait
 		}
 		for i := 0; i < failures && wait < limit; i++ {
+			if wait > limit/2 { // also keeps the doubling from overflowing
+				wait = limit
+				break
+			}
 			wait *= 2
 		}
-		if wait > limit {
-			wait = limit
-		}
 	}
-	return wait + time.Duration(rnd*asyncPollJitter*float64(wait))
+	// The sum must not overflow, also for the largest wait
+	jitter := rnd * policy.Jitter * float64(wait)
+	if jitter >= float64(math.MaxInt64-wait) {
+		return math.MaxInt64
+	}
+	return wait + time.Duration(jitter)
 }
 
 // asyncPollInterval returns the time between status requests from the Retry-After header of the 202 response.
@@ -198,17 +328,18 @@ func (p *PCE) asyncWait(client *http.Client, baseURL string, accepted *http.Resp
 
 	// The PCE says how long to wait between status requests
 	base := asyncPollInterval(accepted.Header.Get("Retry-After"))
-	limit := AsyncTimeout
-	verboseLogf("asyncWait - job %s for %s - poll interval %s", jobHref, targetResource, base)
+	policy := AsyncPolling.normalized()
+	limit := policy.JobTimeout
+	verboseLogf("asyncWait - job %s for %s - poll interval %s - policy %+v", jobHref, targetResource, base, policy)
 
-	var machine pollMachine
+	machine := pollMachine{maxFailures: policy.MaxFailures}
 	var job asyncResults
 	var api APIResponse
 	lastStatus := "unknown"
 	start := time.Now()
 
 	for attempt := 1; ; attempt++ {
-		wait := pollWait(base, machine.failures, pollRandFloat())
+		wait := pollWait(policy, base, machine.failures, pollRandFloat())
 
 		// With a time limit, the wait is cut so that the last status request starts when the limit is reached.
 		event, reason := pollDeadline, ""
@@ -220,7 +351,7 @@ func (p *PCE) asyncWait(client *http.Client, baseURL string, accepted *http.Resp
 			verboseLogf("asyncWait - job %s - status request %d in %s", jobHref, attempt, wait)
 			time.Sleep(wait)
 			var err error
-			job, api, err = p.asyncPoll(client, baseURL+jobHref, asyncPollTimeout)
+			job, api, err = p.asyncPoll(client, baseURL+jobHref, policy.RequestTimeout)
 			event, reason = classifyAsyncPoll(api, err, job)
 			if job.Status != "" {
 				lastStatus = job.Status
@@ -239,7 +370,7 @@ func (p *PCE) asyncWait(client *http.Client, baseURL string, accepted *http.Resp
 			case pollPermanent:
 				msg += "status request returned " + reason
 			case pollDeadline:
-				msg += fmt.Sprintf("not done after %s (AsyncTimeout) - last job status: %s", limit, lastStatus)
+				msg += fmt.Sprintf("not done after %s (JobTimeout, ILLUMIOAPI_ASYNC_TIMEOUT) - last job status: %s", limit, lastStatus)
 			default:
 				msg += fmt.Sprintf("%d status requests in a row failed - last error: %s - last job status: %s", machine.failures, reason, lastStatus)
 			}
@@ -251,10 +382,14 @@ func (p *PCE) asyncWait(client *http.Client, baseURL string, accepted *http.Resp
 	}
 }
 
-// asyncPoll makes one job status request.
+// asyncPoll makes one job status request. A timeout of zero means no time limit.
 func (p *PCE) asyncPoll(client *http.Client, url string, timeout time.Duration) (job asyncResults, api APIResponse, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
+	ctx := context.Background()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
