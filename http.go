@@ -3,7 +3,6 @@ package illumioapi
 import (
 	"bytes"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -64,7 +63,8 @@ type asyncResults struct {
 	JobType     string `json:"job_type"`
 	Description string `json:"description"`
 	Result      struct {
-		Href string `json:"href"`
+		Href    string `json:"href"`
+		Message string `json:"message"`
 	} `json:"result"`
 	Status       string `json:"status"`
 	RequestedAt  string `json:"requested_at"`
@@ -75,7 +75,6 @@ type asyncResults struct {
 }
 
 func (p *PCE) httpSetup(action, apiURL string, body []byte, async bool, headers map[string]string) (APIResponse, error) {
-	var asyncResults asyncResults
 
 	// Get the base URL
 	u, err := url.Parse(apiURL)
@@ -138,21 +137,20 @@ func (p *PCE) httpSetup(action, apiURL string, body []byte, async bool, headers 
 	// Strip base URL for async logging
 	targetResource := strings.TrimPrefix(req.URL.String(), baseURL)
 
-	// Process Async requests
-	if async {
+	// Process Async requests.
+	// Poll only if the PCE accepted the request as an async job (202). Any other response is handled below like a normal response.
+	if async && resp.StatusCode != http.StatusAccepted {
+		verboseLogf("httpSetup - async was requested for %s but the response is not 202 - no polling", targetResource)
+	}
+	if async && resp.StatusCode == http.StatusAccepted {
 		verboseLogf("httpSetup - starting async polling process for %s", targetResource)
-		iteration := 0
-		for asyncResults.Status != "done" {
-			iteration++
-			verboseLogf("httpSetup - checking async results for %s - attempt %d", targetResource, iteration)
-			asyncResults, err = p.asyncPoll(baseURL, resp)
-			if err != nil {
-				return APIResponse{}, err
-			}
+		job, pollResp, err := p.asyncWait(client, baseURL, resp, targetResource)
+		if err != nil {
+			return pollResp, err
 		}
 		verboseLog("httpSetup - async polling done")
 
-		finalReq, err := http.NewRequest("GET", baseURL+asyncResults.Result.Href, httpBody)
+		finalReq, err := http.NewRequest("GET", baseURL+job.Result.Href, httpBody)
 		if err != nil {
 			return APIResponse{}, err
 		}
@@ -193,70 +191,6 @@ func (p *PCE) httpSetup(action, apiURL string, body []byte, async bool, headers 
 
 	// Return data and nil error
 	return response, nil
-}
-
-// asyncPoll is used in async requests to check when the data is ready
-func (p *PCE) asyncPoll(baseURL string, origResp *http.Response) (asyncResults asyncResults, err error) {
-
-	// Create HTTP client and request
-	client := &http.Client{}
-
-	// Create the http transport obect
-	httpTransport := &http.Transport{}
-	if p.DisableTLSChecking {
-		httpTransport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-	}
-	if p.Proxy != "" {
-		proxyUrl, err := url.Parse(p.Proxy)
-		if err != nil {
-			return asyncResults, err
-		}
-		httpTransport.Proxy = http.ProxyURL(proxyUrl)
-	}
-
-	// Add to the client
-	client.Transport = httpTransport
-
-	pollReq, err := http.NewRequest("GET", baseURL+origResp.Header.Get("Location"), nil)
-	verboseLogf("asyncPoll - pollReq.UR.String(): %s", pollReq.URL.String())
-	if err != nil {
-		return asyncResults, err
-	}
-
-	// Set basic authentication and headers
-	pollReq.SetBasicAuth(p.User, p.Key)
-	pollReq.Header.Set("Content-Type", "application/json")
-
-	// Wait for recommended time from Retry-After
-	wait, err := strconv.Atoi(origResp.Header.Get("Retry-After"))
-	verboseLogf("asyncPoll - Retry-After: %d", wait)
-	if err != nil {
-		return asyncResults, err
-	}
-	duration := time.Duration(wait) * time.Second
-	verboseLog("asyncPoll - sleeping for Retry-After period")
-	verboseLogf("asyncPoll - duration.Seconds(): %d", int(duration.Seconds()))
-	time.Sleep(duration)
-
-	// Check if the data is ready
-	verboseLogf("asyncPoll - making http request to %s", pollReq.URL.String())
-	pollResp, err := client.Do(pollReq)
-	if err != nil {
-		return asyncResults, err
-	}
-	defer pollResp.Body.Close()
-	verboseLogf("asyncPoll - http status code: %d", pollResp.StatusCode)
-
-	// Process Response
-	data, err := io.ReadAll(pollResp.Body)
-	if err != nil {
-		return asyncResults, err
-	}
-
-	// Put relevant response info into struct
-	json.Unmarshal(data[:], &asyncResults)
-
-	return asyncResults, err
 }
 
 // httpReq makes an API call to the PCE with sepcified options
@@ -302,7 +236,11 @@ func (p *PCE) httpReq(action, apiURL string, body []byte, async bool, headers ma
 
 // isRetryableFailure determines if an API response/error should trigger a retry:
 // 429, 5xx, or a transport-level error with no HTTP response at all.
+// An async job that ended without a result is not retried: asyncWait already handled the errors that can pass.
 func isRetryableFailure(api APIResponse, err error) bool {
+	if isAsyncError(err) {
+		return false
+	}
 	if api.StatusCode == 429 || api.StatusCode >= 500 {
 		return true
 	}
